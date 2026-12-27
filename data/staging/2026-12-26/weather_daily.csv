@@ -1,0 +1,6 @@
+city,obs_date,temp_max_c,temp_min_c,precipitation_mm,wind_max_kmh
+Karachi,2026-12-26,22.1,10.2,0.0,15.7
+Lahore,2026-12-26,18.2,12.2,5.9,9.0
+Islamabad,2026-12-26,14.7,10.0,21.2,14.7
+Peshawar,2026-12-26,16.3,5.1,0.0,10.7
+Quetta,2026-12-26,0.3,-2.5,0.2,8.0

@@ -1,0 +1,205 @@
+# Airflow 3.4.0 local stack for the video project.
+#
+# Based on the official file:
+#   https://airflow.apache.org/docs/apache-airflow/3.4.0/docker-compose.yaml
+# Changes from the official file (and why):
+#   * LocalExecutor instead of CeleryExecutor: no Redis, no Celery worker,
+#     ~2 GB less RAM. Fine for learning and for one machine.
+#   * LOAD_EXAMPLES off: you see only this project's DAGs.
+#   * A second Postgres ("warehouse-db") that plays the role of the data
+#     warehouse, exposed on localhost:5433 so you can open it in DBeaver/psql.
+#   * ./data mounted for the raw/staging/report files, ./tests for pytest.
+#
+# Not for production: default passwords, no TLS, everything on one host.
+x-airflow-common:
+  &airflow-common
+  image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:3.4.0}
+  env_file:
+    - ${ENV_FILE_PATH:-.env}
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    # Default is 32 worker processes; 4 is enough for a laptop with 3 GB for Docker.
+    AIRFLOW__CORE__PARALLELISM: '4'
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY:-}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    # Tasks talk to the API server over HTTP in Airflow 3. Use the service
+    # name, never localhost (localhost = the container itself).
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-airflow_jwt_secret}
+    AIRFLOW__API_AUTH__JWT_ISSUER: ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    # Pick up DAG file changes quickly while recording (default is 5 minutes).
+    AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: '30'
+    # Connection to the warehouse, defined as an env var (no UI clicking needed).
+    AIRFLOW_CONN_WAREHOUSE_DB: 'postgres://warehouse:warehouse@warehouse-db:5432/warehouse'
+    # Project settings (see .env)
+    WEATHER_SOURCE: ${WEATHER_SOURCE:-api}
+    ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    PIPELINE_DATA_DIR: /opt/airflow/data
+    _PIP_ADDITIONAL_REQUIREMENTS: ${_PIP_ADDITIONAL_REQUIREMENTS:-}
+    AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
+  volumes:
+    - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+    - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+    - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
+    - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+    - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data
+    - ${AIRFLOW_PROJ_DIR:-.}/tests:/opt/airflow/tests
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+    warehouse-db:
+      condition: service_healthy
+services:
+  # Airflow's own metadata database (DAG runs, task states, XComs, users)
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+  # The "data warehouse" our pipeline loads into. Kept separate on purpose:
+  # never put business data in Airflow's metadata DB.
+  warehouse-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: warehouse
+      POSTGRES_PASSWORD: warehouse
+      POSTGRES_DB: warehouse
+    ports:
+      - "5433:5432"
+    volumes:
+      - warehouse-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "warehouse"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      # Built-in health endpoint: far lighter than starting the airflow CLI.
+      test: ["CMD", "curl", "--fail", "--max-time", "8", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      # "timeout" kills a slow check, so unfinished checks never pile up in RAM.
+      test: ["CMD-SHELL", 'timeout -k 5 80 airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 300s
+      timeout: 90s
+      retries: 3
+      start_period: 180s
+      start_interval: 60s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+  # Required in Airflow 3 for deferrable operators/sensors. Without it,
+  # deferred tasks wait forever with no error.
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      # "timeout" kills a slow check, so unfinished checks never pile up in RAM.
+      test: ["CMD-SHELL", 'timeout -k 5 80 airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 300s
+      timeout: 90s
+      retries: 3
+      start_period: 180s
+      start_interval: 60s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+  # One-off setup: migrates the metadata DB, creates the admin user, fixes
+  # folder ownership, then exits with code 0.
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        if [[ -z "${AIRFLOW_UID}" ]]; then
+          echo -e "\033[1;33mWARNING!!!: AIRFLOW_UID not set!\e[0m"
+          echo "On Linux run:  echo \"AIRFLOW_UID=$$(id -u)\" > .env"
+          export AIRFLOW_UID=$$(id -u)
+        fi
+        one_meg=1048576
+        mem_available=$$(($$(getconf _PHYS_PAGES) * $$(getconf PAGE_SIZE) / one_meg))
+        if (( mem_available < 4000 )) ; then
+          echo -e "\033[1;33mWARNING!!!: Not enough memory for Docker. At least 4GB required, you have $$(numfmt --to iec $$((mem_available * one_meg))).\e[0m"
+        fi
+        mkdir -v -p /opt/airflow/{logs,dags,plugins,config,data}
+        /entrypoint airflow version
+        /entrypoint airflow config list >/dev/null
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,dags,plugins,config,data}
+        echo "Init done."
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+      _PIP_ADDITIONAL_REQUIREMENTS: ''
+    user: "0:0"
+  # Run CLI commands:  docker compose run --rm airflow-cli airflow dags list
+  airflow-cli:
+    <<: *airflow-common
+    profiles:
+      - debug
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command:
+      - bash
+      - -c
+      - airflow
+    depends_on:
+      <<: *airflow-common-depends-on
+volumes:
+  postgres-db-volume:
+  warehouse-db-volume:

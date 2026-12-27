@@ -1,0 +1,33 @@
+{
+  "latitude": 24.850615,
+  "longitude": 66.992485,
+  "generationtime_ms": 27.332544326782227,
+  "utc_offset_seconds": 18000,
+  "timezone": "Asia/Karachi",
+  "timezone_abbreviation": "GMT+5",
+  "elevation": 7.0,
+  "daily_units": {
+    "time": "iso8601",
+    "temperature_2m_max": "\u00b0C",
+    "temperature_2m_min": "\u00b0C",
+    "precipitation_sum": "mm",
+    "wind_speed_10m_max": "km/h"
+  },
+  "daily": {
+    "time": [
+      "2026-12-25"
+    ],
+    "temperature_2m_max": [
+      23.4
+    ],
+    "temperature_2m_min": [
+      12.9
+    ],
+    "precipitation_sum": [
+      0.0
+    ],
+    "wind_speed_10m_max": [
+      12.2
+    ]
+  }
+}
